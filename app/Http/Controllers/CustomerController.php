@@ -8,6 +8,7 @@ use App\Models\Order;
 use App\Models\OrderDetail;
 use App\Models\Notification;
 use App\Models\Review;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class CustomerController extends Controller
@@ -169,79 +170,79 @@ class CustomerController extends Controller
             return redirect()->back()->with('error', 'Keranjang kosong!');
         }
 
-        // Cek stok sebelum membuat pesanan
-        foreach ($cart as $id => $details) {
-            $menu = Menu::find($id);
-            if (!$menu || $menu->stock < $details['quantity']) {
-                $namaMenu = $menu ? $menu->name : $details['name'];
-                $sisa = $menu ? $menu->stock : 0;
-                return redirect()->back()->with('error', "Mohon maaf, stok untuk {$namaMenu} tidak mencukupi. Sisa stok: {$sisa}. Silakan kurangi pesanan Anda.");
+        $result = DB::transaction(function () use ($request, $cart) {
+            $verifiedItems = [];
+            $total = 0;
+            $itemsText = [];
+
+            // Cek stok dan ambil harga terbaru dari DB dengan row-level lock
+            foreach ($cart as $id => $details) {
+                $menu = Menu::where('id', $id)->lockForUpdate()->first();
+                if (! $menu || $menu->stock < $details['quantity']) {
+                    $namaMenu = $menu ? $menu->name : $details['name'];
+                    $sisa = $menu ? $menu->stock : 0;
+                    return [
+                        'error' => "Mohon maaf, stok untuk {$namaMenu} tidak mencukupi. Sisa stok: {$sisa}. Silakan kurangi pesanan Anda.",
+                    ];
+                }
+
+                $verifiedItems[] = [
+                    'menu' => $menu,
+                    'quantity' => (int) $details['quantity'],
+                    'price' => $menu->price,
+                ];
+                $total += $menu->price * (int) $details['quantity'];
+                $itemsText[] = ((int) $details['quantity']) . 'x ' . $menu->name;
             }
-        }
 
-        $total = 0;
-        $itemsText = [];
-        foreach ($cart as $details) {
-            $total += $details['price'] * $details['quantity'];
-            $itemsText[] = $details['quantity'] . 'x ' . $details['name'];
-        }
+            $ongkir = ($request->pengiriman === 'diantar') ? 10000 : 0;
+            $total += $ongkir;
 
-        $ongkir = ($request->pengiriman === 'diantar') ? 10000 : 0;
-        $total += $ongkir;
-
-        // Simpan dengan kode sementara, akan diupdate dengan ID yang pasti unik
-        $order = Order::create([
-            'order_code' => 'TEMP',
-            'items' => implode(', ', $itemsText),
-            'total' => $total,
-            'status' => 'pending',
-            'payment_method' => $request->pembayaran,
-            'order_date' => now()->toDateString(),
-            'user_id' => auth()->id(),
-            'no_hp' => $request->no_hp,
-            'pengiriman' => $request->pengiriman,
-            'alamat' => $request->alamat,
-            'bank_tujuan' => $request->bank_tujuan,
-        ]);
-
-        // Ambil order terakhir yang valid untuk melanjutkan urutan nomor order_code
-        $lastOrder = Order::where('id', '<', $order->id)
-                         ->where('order_code', 'LIKE', 'ORD-%')
-                         ->orderBy('id', 'desc')
-                         ->first();
-                         
-        $nextNumber = 1;
-        if ($lastOrder && preg_match('/ORD-(\d+)/', $lastOrder->order_code, $matches)) {
-            $nextNumber = intval($matches[1]) + 1;
-        }
-
-        // Update dengan kode pesanan yang dijamin berurutan
-        $order->update([
-            'order_code' => 'ORD-' . str_pad($nextNumber, 4, '0', STR_PAD_LEFT)
-        ]);
-
-        foreach ($cart as $id => $details) {
-            OrderDetail::create([
-                'order_id' => $order->id,
-                'menu_id' => $id,
-                'jumlah' => $details['quantity'],
-                'harga' => $details['price'],
+            // Gunakan kode sementara yang unik (UUID) agar tidak bentrok constraint unique
+            $order = Order::create([
+                'order_code' => 'TEMP-' . Str::uuid(),
+                'items' => implode(', ', $itemsText),
+                'total' => $total,
+                'status' => 'pending',
+                'payment_method' => $request->pembayaran,
+                'order_date' => now()->toDateString(),
+                'user_id' => auth()->id(),
+                'no_hp' => $request->no_hp,
+                'pengiriman' => $request->pengiriman,
+                'alamat' => $request->alamat,
+                'bank_tujuan' => $request->bank_tujuan,
             ]);
-            
-            // Reduce stock
-            $menu = Menu::find($id);
-            if ($menu && $menu->stock >= $details['quantity']) {
-                $menu->decrement('stock', $details['quantity']);
-            }
-        }
 
-        // Buat notifikasi untuk Admin
-        Notification::create([
-            'title' => 'Pesanan Baru Masuk!',
-            'message' => 'Pesanan ' . $order->order_code . ' sebesar Rp ' . number_format($total, 0, ',', '.') . ' telah masuk.',
-            'type' => 'order',
-            'is_read' => false,
-        ]);
+            // Gunakan ID pesanan agar kode ORD-XXXX dijamin unik dan bebas race condition
+            $order->update([
+                'order_code' => 'ORD-' . str_pad($order->id, 4, '0', STR_PAD_LEFT),
+            ]);
+
+            foreach ($verifiedItems as $item) {
+                OrderDetail::create([
+                    'order_id' => $order->id,
+                    'menu_id' => $item['menu']->id,
+                    'jumlah' => $item['quantity'],
+                    'harga' => $item['price'],
+                ]);
+
+                $item['menu']->decrement('stock', $item['quantity']);
+            }
+
+            // Buat notifikasi untuk Admin
+            Notification::create([
+                'title' => 'Pesanan Baru Masuk!',
+                'message' => 'Pesanan ' . $order->order_code . ' sebesar Rp ' . number_format($total, 0, ',', '.') . ' telah masuk.',
+                'type' => 'order',
+                'is_read' => false,
+            ]);
+
+            return ['order' => $order];
+        });
+
+        if (isset($result['error'])) {
+            return redirect()->back()->with('error', $result['error']);
+        }
 
         session()->forget('cart');
         return redirect()->route('pelanggan.orders')->with('success', 'Pesanan berhasil dibuat! Silakan unggah bukti pembayaran Anda di bawah ini.');
