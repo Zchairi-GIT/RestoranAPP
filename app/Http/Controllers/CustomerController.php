@@ -335,6 +335,10 @@ class CustomerController extends Controller
         $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
 
         // Bisa diterima jika status sedang diantar/shipping (ready) atau selesai (completed)
+        if (! in_array($order->status, ['ready', 'completed'], true)) {
+            return redirect()->back()->with('error', 'Pesanan belum dapat diterima karena status saat ini tidak valid.');
+        }
+
         $order->update(['status' => 'diterima']);
 
         return redirect()->back()->with('success', 'Pesanan telah diterima. Silakan berikan ulasan Anda!');
