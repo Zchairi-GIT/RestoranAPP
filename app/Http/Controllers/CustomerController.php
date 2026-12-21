@@ -1,0 +1,365 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use App\Models\Menu;
+use App\Models\Order;
+use App\Models\OrderDetail;
+use App\Models\Notification;
+use App\Models\Review;
+use Illuminate\Support\Str;
+
+class CustomerController extends Controller
+{
+    public function home()
+    {
+        $menus = Menu::WhereIn('id',[5,7,8,12])->get();
+        // Transform the DB columns to match what the Blade view expects
+        $menus->map(function ($item) {
+            $item->id_menu = $item->id;
+            $item->nama_menu = $item->name;
+            $item->foto = $item->image;
+            $item->kategori_menu = $item->category;
+            $item->harga = $item->price;
+            $item->stok_tampil = $item->stock;
+            return $item;
+        });
+        
+        $reviews = \App\Models\Review::with('user')->latest()->take(3)->get();
+        
+        // Rata-rata Ulasan & Distribusi untuk Frontend
+        $totalUlasan = \App\Models\Review::count();
+        $ratingRataRata = \App\Models\Review::avg('rating') ?? 0;
+        
+        $ratingCounts = [];
+        for ($i = 5; $i >= 1; $i--) {
+            $ratingCounts[$i] = \App\Models\Review::where('rating', $i)->count();
+        }
+        
+        $cartCount = session('cart') ? count(session('cart')) : 0;
+        return view('customer.pelanggan.index', compact('menus', 'cartCount', 'reviews', 'totalUlasan', 'ratingRataRata', 'ratingCounts'));
+    }
+
+    public function menu()
+    {
+        $menus = Menu::orderBy('id', 'desc')->get();
+        $menus->map(function ($item) {
+            $item->id_menu = $item->id;
+            $item->nama_menu = $item->name;
+            $item->foto = $item->image;
+            $item->kategori_menu = $item->category;
+            $item->harga = $item->price;
+            $item->stok_tampil = $item->stock;
+            return $item;
+        });
+
+        $cartCount = session('cart') ? count(session('cart')) : 0;
+        return view('customer.pelanggan.menu', compact('menus', 'cartCount'));
+    }
+
+    public function reviews()
+    {
+        $reviews = \App\Models\Review::with('user')->latest()->get();
+        $cartCount = session('cart') ? count(session('cart')) : 0;
+        return view('customer.pelanggan.reviews', compact('reviews', 'cartCount'));
+    }
+
+    public function addCart(Request $request)
+    {
+        $menu_id = $request->menu_id;
+        $menu = Menu::findOrFail($menu_id);
+        
+        $cart = session()->get('cart', []);
+        
+        $currentQuantity = isset($cart[$menu_id]) ? $cart[$menu_id]['quantity'] : 0;
+        
+        if ($currentQuantity + 1 > $menu->stock) {
+            if ($request->ajax()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Maaf, stok ' . $menu->name . ' tidak mencukupi (sisa: ' . $menu->stock . ')'
+                ], 400);
+            }
+            return redirect()->back()->with('error', 'Stok tidak mencukupi!');
+        }
+        
+        if (isset($cart[$menu_id])) {
+            $cart[$menu_id]['quantity']++;
+        } else {
+            $cart[$menu_id] = [
+                'name' => $menu->name,
+                'quantity' => 1,
+                'price' => $menu->price,
+            ];
+        }
+        
+        session()->put('cart', $cart);
+        if ($request->ajax()) {
+            return response()->json([
+                'success' => true,
+                'cartCount' => count($cart),
+                'message' => 'Berhasil ditambahkan ke keranjang!',
+                'cartDrawerHtml' => view('customer.pelanggan.partials.cart_drawer')->render(),
+                'checkoutHtml' => view('customer.pelanggan.checkout')->render()
+            ]);
+        }
+
+        return redirect()->back()->with('success', 'Menu ditambahkan ke keranjang!');
+    }
+
+    public function reduceCart(Request $request)
+    {
+        $menu_id = $request->menu_id;
+        $cart = session()->get('cart');
+        
+        if (isset($cart[$menu_id])) {
+            if ($cart[$menu_id]['quantity'] > 1) {
+                $cart[$menu_id]['quantity']--;
+            } else {
+                unset($cart[$menu_id]);
+            }
+            session()->put('cart', $cart);
+        }
+        
+        if ($request->ajax()) {
+            return response()->json([
+                'success' => true,
+                'cartCount' => $cart ? count($cart) : 0,
+                'cartDrawerHtml' => view('customer.pelanggan.partials.cart_drawer')->render(),
+                'checkoutHtml' => view('customer.pelanggan.checkout')->render()
+            ]);
+        }
+
+        return redirect()->back();
+    }
+
+    public function removeCart(Request $request)
+    {
+        $menu_id = $request->menu_id;
+        $cart = session()->get('cart');
+        
+        if (isset($cart[$menu_id])) {
+            unset($cart[$menu_id]);
+            session()->put('cart', $cart);
+        }
+        
+        if ($request->ajax()) {
+            return response()->json([
+                'success' => true,
+                'cartCount' => $cart ? count($cart) : 0,
+                'message' => 'Berhasil dihapus dari keranjang!',
+                'cartDrawerHtml' => view('customer.pelanggan.partials.cart_drawer')->render(),
+                'checkoutHtml' => view('customer.pelanggan.checkout')->render()
+            ]);
+        }
+
+        return redirect()->back();
+    }
+
+    public function storeOrder(Request $request)
+    {
+        $request->validate([
+            'no_hp' => 'required|string',
+            'pengiriman' => 'required|string',
+        ]);
+
+        $cart = session()->get('cart');
+        if (!$cart) {
+            return redirect()->back()->with('error', 'Keranjang kosong!');
+        }
+
+        // Cek stok sebelum membuat pesanan
+        foreach ($cart as $id => $details) {
+            $menu = Menu::find($id);
+            if (!$menu || $menu->stock < $details['quantity']) {
+                $namaMenu = $menu ? $menu->name : $details['name'];
+                $sisa = $menu ? $menu->stock : 0;
+                return redirect()->back()->with('error', "Mohon maaf, stok untuk {$namaMenu} tidak mencukupi. Sisa stok: {$sisa}. Silakan kurangi pesanan Anda.");
+            }
+        }
+
+        $total = 0;
+        $itemsText = [];
+        foreach ($cart as $details) {
+            $total += $details['price'] * $details['quantity'];
+            $itemsText[] = $details['quantity'] . 'x ' . $details['name'];
+        }
+
+        $ongkir = ($request->pengiriman === 'diantar') ? 10000 : 0;
+        $total += $ongkir;
+
+        // Simpan dengan kode sementara, akan diupdate dengan ID yang pasti unik
+        $order = Order::create([
+            'order_code' => 'TEMP',
+            'items' => implode(', ', $itemsText),
+            'total' => $total,
+            'status' => 'pending',
+            'payment_method' => $request->pembayaran,
+            'order_date' => now()->toDateString(),
+            'user_id' => auth()->id(),
+            'no_hp' => $request->no_hp,
+            'pengiriman' => $request->pengiriman,
+            'alamat' => $request->alamat,
+            'bank_tujuan' => $request->bank_tujuan,
+        ]);
+
+        // Ambil order terakhir yang valid untuk melanjutkan urutan nomor order_code
+        $lastOrder = Order::where('id', '<', $order->id)
+                         ->where('order_code', 'LIKE', 'ORD-%')
+                         ->orderBy('id', 'desc')
+                         ->first();
+                         
+        $nextNumber = 1;
+        if ($lastOrder && preg_match('/ORD-(\d+)/', $lastOrder->order_code, $matches)) {
+            $nextNumber = intval($matches[1]) + 1;
+        }
+
+        // Update dengan kode pesanan yang dijamin berurutan
+        $order->update([
+            'order_code' => 'ORD-' . str_pad($nextNumber, 4, '0', STR_PAD_LEFT)
+        ]);
+
+        foreach ($cart as $id => $details) {
+            OrderDetail::create([
+                'order_id' => $order->id,
+                'menu_id' => $id,
+                'jumlah' => $details['quantity'],
+                'harga' => $details['price'],
+            ]);
+            
+            // Reduce stock
+            $menu = Menu::find($id);
+            if ($menu && $menu->stock >= $details['quantity']) {
+                $menu->decrement('stock', $details['quantity']);
+            }
+        }
+
+        // Buat notifikasi untuk Admin
+        Notification::create([
+            'title' => 'Pesanan Baru Masuk!',
+            'message' => 'Pesanan ' . $order->order_code . ' sebesar Rp ' . number_format($total, 0, ',', '.') . ' telah masuk.',
+            'type' => 'order',
+            'is_read' => false,
+        ]);
+
+        session()->forget('cart');
+        return redirect()->route('pelanggan.orders')->with('success', 'Pesanan berhasil dibuat! Silakan unggah bukti pembayaran Anda di bawah ini.');
+    }
+
+    public function myOrders()
+    {
+        // Hanya memuat 25 pesanan terakhir agar tidak lambat
+        $orders = Order::where('user_id', auth()->id())->orderBy('created_at', 'desc')->take(25)->get();
+        return view('customer.orders.index', compact('orders'));
+    }
+
+    public function apiOrderStatus()
+    {
+        // Mengambil status dari 25 pesanan terakhir secara ringan
+        $orders = Order::where('user_id', auth()->id())
+                    ->select('id', 'status', 'pengiriman')
+                    ->orderBy('created_at', 'desc')
+                    ->take(25)
+                    ->get();
+        
+        return response()->json($orders);
+    }
+
+    public function cancelOrder(Request $request, $id)
+    {
+        $request->validate([
+            'cancel_reason' => 'required|string|max:255',
+        ]);
+
+        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
+
+        if ($order->status !== 'pending') {
+            return redirect()->back()->with('error', 'Pesanan tidak dapat dibatalkan karena sudah diproses.');
+        }
+
+        // Return stock
+        $orderDetails = OrderDetail::where('order_id', $order->id)->get();
+        foreach ($orderDetails as $detail) {
+            $menu = Menu::find($detail->menu_id);
+            if ($menu) {
+                $menu->increment('stock', $detail->jumlah);
+            }
+        }
+
+        $order->update([
+            'status' => 'dibatalkan',
+            'cancel_reason' => $request->cancel_reason
+        ]);
+
+        return redirect()->back()->with('success', 'Pesanan berhasil dibatalkan.');
+    }
+
+    public function uploadBukti(Request $request, $id)
+    {
+        $request->validate([
+            'bukti_pembayaran' => 'required|image|mimes:jpeg,png,jpg|max:2048',
+        ], [
+            'bukti_pembayaran.required' => 'Silakan pilih file gambar bukti pembayaran.',
+            'bukti_pembayaran.image' => 'File harus berupa gambar.',
+            'bukti_pembayaran.mimes' => 'Format gambar harus jpeg, png, atau jpg.',
+            'bukti_pembayaran.max' => 'Ukuran gambar maksimal 2MB.',
+        ]);
+
+        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
+
+        if ($order->status !== 'pending') {
+            return redirect()->back()->with('error', 'Bukti pembayaran tidak dapat diunggah untuk pesanan ini.');
+        }
+
+        if ($request->hasFile('bukti_pembayaran')) {
+            $path = $request->file('bukti_pembayaran')->store('bukti_pembayaran', 'public');
+            $order->update(['bukti_pembayaran' => $path]);
+            
+            // Buat notifikasi untuk Admin
+            Notification::create([
+                'title' => 'Bukti Pembayaran Diunggah!',
+                'message' => 'Pelanggan telah mengunggah bukti pembayaran untuk pesanan ' . $order->order_code . '.',
+                'type' => 'order',
+                'is_read' => false,
+            ]);
+
+            return redirect()->back()->with('success', 'Bukti pembayaran berhasil diunggah! Mohon tunggu verifikasi admin.');
+        }
+
+        return redirect()->back()->with('error', 'Gagal mengunggah bukti.');
+    }
+
+    public function receiveOrder($id)
+    {
+        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
+
+        // Bisa diterima jika status sedang diantar/shipping (ready) atau selesai (completed)
+        $order->update(['status' => 'diterima']);
+
+        return redirect()->back()->with('success', 'Pesanan telah diterima. Silakan berikan ulasan Anda!');
+    }
+
+    public function storeReview(Request $request, $id)
+    {
+        $request->validate([
+            'rating' => 'required|integer|min:1|max:5',
+            'komentar' => 'nullable|string',
+        ]);
+
+        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
+
+        if (Review::where('order_id', $order->id)->exists()) {
+            return redirect()->back()->with('error', 'Anda sudah memberikan ulasan untuk pesanan ini.');
+        }
+
+        Review::create([
+            'user_id' => auth()->id(),
+            'order_id' => $order->id,
+            'rating' => $request->rating,
+            'komentar' => $request->komentar,
+        ]);
+
+        return redirect()->back()->with('success', 'Terima kasih atas ulasan Anda!');
+    }
+}
