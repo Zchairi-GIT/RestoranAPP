@@ -3,7 +3,10 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
+use App\Models\Menu;
 use App\Models\Order;
+use App\Models\OrderDetail;
+use Illuminate\Support\Facades\DB;
 
 class OrderController extends Controller
 {
@@ -38,9 +41,33 @@ class OrderController extends Controller
             'status' => 'required|in:pending,cooking,ready,completed,dibatalkan'
         ]);
 
-        $order->update(['status' => $request->status]);
+        $result = DB::transaction(function () use ($request, $order) {
+            $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
 
-        return redirect()->back()->with('success', 'Status pesanan berhasil diperbarui!');
+            if ($lockedOrder->status === 'dibatalkan') {
+                return ['error' => 'Pesanan yang sudah dibatalkan tidak dapat diubah statusnya.'];
+            }
+
+            if ($request->status === 'dibatalkan') {
+                $orderDetails = OrderDetail::where('order_id', $lockedOrder->id)->get();
+                foreach ($orderDetails as $detail) {
+                    $menu = Menu::where('id', $detail->menu_id)->lockForUpdate()->first();
+                    if ($menu) {
+                        $menu->increment('stock', $detail->jumlah);
+                    }
+                }
+            }
+
+            $lockedOrder->update(['status' => $request->status]);
+
+            return ['success' => 'Status pesanan berhasil diperbarui!'];
+        });
+
+        if (isset($result['error'])) {
+            return redirect()->back()->with('error', $result['error']);
+        }
+
+        return redirect()->back()->with('success', $result['success']);
     }
 
     public function checkNewOrders(Request $request)
