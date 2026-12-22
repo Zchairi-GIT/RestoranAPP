@@ -274,25 +274,37 @@ class CustomerController extends Controller
             'cancel_reason' => 'required|string|max:255',
         ]);
 
-        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
+        $result = DB::transaction(function () use ($request, $id) {
+            $order = Order::where('id', $id)
+                ->where('user_id', auth()->id())
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        if ($order->status !== 'pending') {
-            return redirect()->back()->with('error', 'Pesanan tidak dapat dibatalkan karena sudah diproses.');
-        }
-
-        // Return stock
-        $orderDetails = OrderDetail::where('order_id', $order->id)->get();
-        foreach ($orderDetails as $detail) {
-            $menu = Menu::find($detail->menu_id);
-            if ($menu) {
-                $menu->increment('stock', $detail->jumlah);
+            if ($order->status !== 'pending') {
+                return [
+                    'error' => 'Pesanan tidak dapat dibatalkan karena sudah diproses.',
+                ];
             }
-        }
 
-        $order->update([
-            'status' => 'dibatalkan',
-            'cancel_reason' => $request->cancel_reason
-        ]);
+            $orderDetails = OrderDetail::where('order_id', $order->id)->get();
+            foreach ($orderDetails as $detail) {
+                $menu = Menu::where('id', $detail->menu_id)->lockForUpdate()->first();
+                if ($menu) {
+                    $menu->increment('stock', $detail->jumlah);
+                }
+            }
+
+            $order->update([
+                'status' => 'dibatalkan',
+                'cancel_reason' => $request->cancel_reason,
+            ]);
+
+            return ['success' => true];
+        });
+
+        if (isset($result['error'])) {
+            return redirect()->back()->with('error', $result['error']);
+        }
 
         return redirect()->back()->with('success', 'Pesanan berhasil dibatalkan.');
     }
