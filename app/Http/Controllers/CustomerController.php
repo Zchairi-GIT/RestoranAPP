@@ -9,6 +9,7 @@ use App\Models\OrderDetail;
 use App\Models\Notification;
 use App\Models\Review;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class CustomerController extends Controller
@@ -298,6 +299,16 @@ class CustomerController extends Controller
 
     public function uploadBukti(Request $request, $id)
     {
+        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
+
+        if (! in_array(strtolower((string) $order->payment_method), ['qris', 'transfer'], true)) {
+            return redirect()->back()->with('error', 'Bukti pembayaran hanya dapat diunggah untuk metode pembayaran QRIS atau Transfer Bank.');
+        }
+
+        if ($order->status !== 'pending') {
+            return redirect()->back()->with('error', 'Bukti pembayaran tidak dapat diunggah untuk pesanan ini.');
+        }
+
         $request->validate([
             'bukti_pembayaran' => 'required|image|mimes:jpeg,png,jpg|max:2048',
         ], [
@@ -307,28 +318,68 @@ class CustomerController extends Controller
             'bukti_pembayaran.max' => 'Ukuran gambar maksimal 2MB.',
         ]);
 
-        $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
-
-        if ($order->status !== 'pending') {
-            return redirect()->back()->with('error', 'Bukti pembayaran tidak dapat diunggah untuk pesanan ini.');
+        if (! $request->hasFile('bukti_pembayaran') || ! $request->file('bukti_pembayaran')->isValid()) {
+            return redirect()->back()->with('error', 'Gagal mengunggah bukti.');
         }
 
-        if ($request->hasFile('bukti_pembayaran')) {
-            $path = $request->file('bukti_pembayaran')->store('bukti_pembayaran', 'public');
-            $order->update(['bukti_pembayaran' => $path]);
-            
-            // Buat notifikasi untuk Admin
-            Notification::create([
-                'title' => 'Bukti Pembayaran Diunggah!',
-                'message' => 'Pelanggan telah mengunggah bukti pembayaran untuk pesanan ' . $order->order_code . '.',
-                'type' => 'order',
-                'is_read' => false,
-            ]);
+        $newPath = $request->file('bukti_pembayaran')->store('bukti_pembayaran', 'public');
 
-            return redirect()->back()->with('success', 'Bukti pembayaran berhasil diunggah! Mohon tunggu verifikasi admin.');
+        if (! $newPath) {
+            return redirect()->back()->with('error', 'Gagal mengunggah bukti.');
         }
 
-        return redirect()->back()->with('error', 'Gagal mengunggah bukti.');
+        try {
+            $uploadResult = DB::transaction(function () use ($order, $newPath) {
+                $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+
+                if (! in_array(strtolower((string) $lockedOrder->payment_method), ['qris', 'transfer'], true)) {
+                    throw new \RuntimeException('Metode pembayaran tidak mendukung unggah bukti.');
+                }
+
+                if ($lockedOrder->status !== 'pending') {
+                    throw new \RuntimeException('Status pesanan tidak valid untuk unggah bukti.');
+                }
+
+                $oldPath = $lockedOrder->bukti_pembayaran;
+                $isReupload = ! empty($oldPath);
+
+                $lockedOrder->update(['bukti_pembayaran' => $newPath]);
+
+                // Buat notifikasi untuk Admin hanya saat unggahan bukti pertama
+                if (! $isReupload) {
+                    Notification::create([
+                        'title' => 'Bukti Pembayaran Diunggah!',
+                        'message' => 'Pelanggan telah mengunggah bukti pembayaran untuk pesanan ' . $lockedOrder->order_code . '.',
+                        'type' => 'order',
+                        'is_read' => false,
+                    ]);
+                }
+
+                return [
+                    'oldPath' => $oldPath,
+                    'isReupload' => $isReupload,
+                ];
+            });
+        } catch (\Throwable $e) {
+            // Hapus file baru yang sempat tersimpan agar tidak menjadi orphan; file lama tetap utuh
+            if (Storage::disk('public')->exists($newPath)) {
+                Storage::disk('public')->delete($newPath);
+            }
+
+            return redirect()->back()->with('error', 'Gagal mengunggah bukti pembayaran.');
+        }
+
+        // Hapus file lama hanya setelah file baru tersimpan dan database berhasil diperbarui
+        $oldPath = $uploadResult['oldPath'];
+        if ($uploadResult['isReupload'] && $oldPath !== $newPath && Storage::disk('public')->exists($oldPath)) {
+            Storage::disk('public')->delete($oldPath);
+        }
+
+        $message = $uploadResult['isReupload']
+            ? 'Bukti pembayaran berhasil diperbarui! Mohon tunggu verifikasi admin.'
+            : 'Bukti pembayaran berhasil diunggah! Mohon tunggu verifikasi admin.';
+
+        return redirect()->back()->with('success', $message);
     }
 
     public function receiveOrder($id)
