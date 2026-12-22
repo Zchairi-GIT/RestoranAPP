@@ -3,7 +3,10 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use App\Models\Menu;
 use App\Models\Order;
+use App\Models\OrderDetail;
 
 class OrderController extends Controller
 {
@@ -38,7 +41,48 @@ class OrderController extends Controller
             'status' => 'required|in:pending,cooking,ready,completed,dibatalkan'
         ]);
 
-        $order->update(['status' => $request->status]);
+        $newStatus = $request->status;
+
+        $result = DB::transaction(function () use ($order, $newStatus) {
+            $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+            $currentStatus = $lockedOrder->status;
+
+            if (in_array($currentStatus, ['dibatalkan', 'diterima', 'completed', 'selesai'], true)) {
+                return [
+                    'error' => 'Status pesanan yang sudah selesai atau dibatalkan tidak dapat diubah lagi.',
+                ];
+            }
+
+            $allowedTransitions = [
+                'pending' => ['pending', 'cooking', 'ready', 'completed', 'dibatalkan'],
+                'cooking' => ['cooking', 'ready', 'completed', 'dibatalkan'],
+                'ready' => ['ready', 'completed', 'dibatalkan'],
+            ];
+
+            if (! isset($allowedTransitions[$currentStatus]) || ! in_array($newStatus, $allowedTransitions[$currentStatus], true)) {
+                return [
+                    'error' => 'Perubahan status pesanan tidak valid.',
+                ];
+            }
+
+            if ($newStatus === 'dibatalkan') {
+                $orderDetails = OrderDetail::where('order_id', $lockedOrder->id)->get();
+                foreach ($orderDetails as $detail) {
+                    $menu = Menu::where('id', $detail->menu_id)->lockForUpdate()->first();
+                    if ($menu) {
+                        $menu->increment('stock', $detail->jumlah);
+                    }
+                }
+            }
+
+            $lockedOrder->update(['status' => $newStatus]);
+
+            return ['success' => true];
+        });
+
+        if (isset($result['error'])) {
+            return redirect()->back()->with('error', $result['error']);
+        }
 
         return redirect()->back()->with('success', 'Status pesanan berhasil diperbarui!');
     }
