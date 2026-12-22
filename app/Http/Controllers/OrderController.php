@@ -90,13 +90,10 @@ class OrderController extends Controller
 
     public function tracking(Request $request)
     {
-        // For tracking, we mainly want to see orders that are not 'selesai' or 'dibatalkan'
-        // Or we might want to see all orders today.
-        $orders = Order::whereDate('created_at', today())
-                       ->whereNotIn('status', ['selesai', 'dibatalkan'])
+        $orders = Order::whereIn('status', ['pending', 'cooking', 'ready'])
                        ->orderBy('created_at', 'asc')
                        ->get();
-                       
+
         return view('admin.order.tracking', compact('orders'));
     }
 }
