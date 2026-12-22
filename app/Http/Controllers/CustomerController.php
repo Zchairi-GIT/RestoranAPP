@@ -354,6 +354,10 @@ class CustomerController extends Controller
 
         $order = Order::where('id', $id)->where('user_id', auth()->id())->firstOrFail();
 
+        if (! in_array($order->status, ['diterima', 'completed', 'selesai'], true)) {
+            return redirect()->back()->with('error', 'Ulasan hanya dapat diberikan untuk pesanan yang sudah diterima atau selesai.');
+        }
+
         if (Review::where('order_id', $order->id)->exists()) {
             return redirect()->back()->with('error', 'Anda sudah memberikan ulasan untuk pesanan ini.');
         }
