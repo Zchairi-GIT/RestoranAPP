@@ -41,14 +41,31 @@ class OrderController extends Controller
             'status' => 'required|in:pending,cooking,ready,completed,dibatalkan'
         ]);
 
-        $result = DB::transaction(function () use ($request, $order) {
-            $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+        $newStatus = $request->status;
 
-            if ($lockedOrder->status === 'dibatalkan') {
-                return ['error' => 'Pesanan yang sudah dibatalkan tidak dapat diubah statusnya.'];
+        $result = DB::transaction(function () use ($order, $newStatus) {
+            $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+            $currentStatus = $lockedOrder->status;
+
+            if (in_array($currentStatus, ['dibatalkan', 'diterima', 'completed', 'selesai'], true)) {
+                return [
+                    'error' => 'Status pesanan yang sudah selesai atau dibatalkan tidak dapat diubah lagi.',
+                ];
             }
 
-            if ($request->status === 'dibatalkan') {
+            $allowedTransitions = [
+                'pending' => ['pending', 'cooking', 'ready', 'completed', 'dibatalkan'],
+                'cooking' => ['cooking', 'ready', 'completed', 'dibatalkan'],
+                'ready' => ['ready', 'completed', 'dibatalkan'],
+            ];
+
+            if (! isset($allowedTransitions[$currentStatus]) || ! in_array($newStatus, $allowedTransitions[$currentStatus], true)) {
+                return [
+                    'error' => 'Perubahan status pesanan tidak valid.',
+                ];
+            }
+
+            if ($newStatus === 'dibatalkan') {
                 $orderDetails = OrderDetail::where('order_id', $lockedOrder->id)->get();
                 foreach ($orderDetails as $detail) {
                     $menu = Menu::where('id', $detail->menu_id)->lockForUpdate()->first();
@@ -58,7 +75,7 @@ class OrderController extends Controller
                 }
             }
 
-            $lockedOrder->update(['status' => $request->status]);
+            $lockedOrder->update(['status' => $newStatus]);
 
             return ['success' => 'Status pesanan berhasil diperbarui!'];
         });
