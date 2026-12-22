@@ -7,4 +7,4 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-\Illuminate\Support\Facades\Schedule::command('menu:reset-stock')->dailyAt('17:16');
+\Illuminate\Support\Facades\Schedule::command('menu:reset-stock')->dailyAt('00:00')->timezone('Asia/Jakarta');

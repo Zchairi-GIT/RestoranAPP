@@ -3,10 +3,10 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use App\Models\Menu;
 use App\Models\Order;
 use App\Models\OrderDetail;
+use Illuminate\Support\Facades\DB;
 
 class OrderController extends Controller
 {
@@ -77,14 +77,14 @@ class OrderController extends Controller
 
             $lockedOrder->update(['status' => $newStatus]);
 
-            return ['success' => true];
+            return ['success' => 'Status pesanan berhasil diperbarui!'];
         });
 
         if (isset($result['error'])) {
             return redirect()->back()->with('error', $result['error']);
         }
 
-        return redirect()->back()->with('success', 'Status pesanan berhasil diperbarui!');
+        return redirect()->back()->with('success', $result['success']);
     }
 
     public function checkNewOrders(Request $request)
@@ -107,13 +107,10 @@ class OrderController extends Controller
 
     public function tracking(Request $request)
     {
-        // For tracking, we mainly want to see orders that are not 'selesai' or 'dibatalkan'
-        // Or we might want to see all orders today.
-        $orders = Order::whereDate('created_at', today())
-                       ->whereNotIn('status', ['selesai', 'dibatalkan'])
+        $orders = Order::whereIn('status', ['pending', 'cooking', 'ready'])
                        ->orderBy('created_at', 'asc')
                        ->get();
-                       
+
         return view('admin.order.tracking', compact('orders'));
     }
 }
